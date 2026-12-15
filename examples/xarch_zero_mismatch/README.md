@@ -1,27 +1,25 @@
-# Cross-Architecture Zero-Mismatch (`logp diff = 0`) Plugin for DeepSeek-V4.1-Flash on Ascend 950DT
+# Cross-Architecture Zero-Mismatch DeepSeek-V4.1-Flash Plugin for vLLM-Ascend
 
-This example demonstrates bitwise-identical (`logp diff = 0`, `bit_diffs = 0`, `ppo_kl = 0.0`)
-RL rollout-trainer log-probability alignment between **NVIDIA H20** (`vllm`) and **Huawei Ascend 950DT**
-(`vllm-ascend`, V2 ModelRunner) on full 40-layer **DeepSeek-V4.1-Flash-1017** under the Scheme-1 native
-quantized checkpoint format (FP4 routed experts + FP8 dense + UE8M0 scales + zero-copy `mmap` Engram).
+Non-invasive `vllm-ascend` V2 ModelRunner plugin and Canonical-Forward / Native-BF16-Backward GRPO LoRA trainer achieving exact bitwise log-probability identity (`bit_diffs = 0`, `logp_max_abs_diff = 0.0`, `train_pre_update_ratio_max_abs_err = 0.0`) across NVIDIA H20-3e (`vllm`) and Huawei Ascend 950DT (`vllm-ascend`).
 
-## Components
+## Architecture
 
-- `dsv41_xarch_ops.py`: Canonical 0-SFU / 0-div / 0-sqrt IEEE-754 primitives, Ozaki-I INT8->INT32 GEMM
-  (`torch_npu.npu_quant_matmul(..., output_dtype=torch.int32)` on Ascend 950DT / `torch._int_mm` on H20),
-  Scheme-1 FP8/FP4+UE8M0 dequantization, and vectorized 2K-capable `sparse_attn_xarch`.
-- `dsv41_xarch_model.py`: Full 40-layer Scheme-1 model with pre-packed Ozaki-I dense weights, fused FP4
-  expert gate+up GEMM, zero-copy POSIX `mmap` Engram tables, and ragged batched execution (`B=32+`).
-- `vllm_xarch_dsv41_plugin.py`: Non-invasive `vllm` / `vllm-ascend` plugin registering
-  `XArchDeepseekV41ForCausalLM` (pinned against `vllm_ascend`'s lazy `register_model()`) and redirecting
-  `vllm_ascend.worker.v2.sample.logprob.compute_token_logprobs` to `log_softmax_xarch`.
-- `dsv41_950_trainer.py`: Single-NPU (`npu:7`) gradient-checkpointed GRPO LoRA trainer over top 5 layers
-  (`35..39`) with zero-extra-HBM `_FrozenFP4Linear` / `_FrozenFP8Linear` autograd functions.
+- **`dsv41_xarch_ops.py`**: Scheme-1 canonical primitives (3-slice Ozaki-I via exact `INT8 x INT8 -> INT32`, 0-SFU nonlinear ops, fixed pairwise reduction trees, vectorized `sparse_attn_xarch`).
+- **`dsv41_xarch_model.py`**: 40-layer DeepSeek-V4.1-Flash-1017 model keeping FP4 routed experts, FP8 dense weights, UE8M0 scales, and POSIX `mmap` Engram tables packed, with full Layer-34 shared-state capture (`h`, `pre_mix`, `compress_kv`, `topk_idxs_raw`, `index_k`, `candidates`).
+- **`vllm_xarch_dsv41_plugin.py`**: Registers `XArchDeepseekV41ForCausalLM` in `ModelRegistry` and hooks both V1 (`Sampler.compute_logprobs`) and V2 (`vllm_ascend.worker.v2.sample.logprob.compute_token_logprobs`).
+- **`dsv41_950_trainer.py`**: Canonical-Forward / Native-BF16-Backward GRPO LoRA trainer (`_CanonicalLayerAutograd` + `_CanonicalHeadLogprobAutograd`) over layers `35..39` (20 LoRA pairs, `r=4`, `alpha=16`, `616,960` params, FP32 AdamW). Ensures `new_lp_before_step == rollout_lp == verify_lp` bit-for-bit (`ratio == 1.0`, `clip_frac == 0.0`) before every optimizer step.
+- **`dsv41_950_vllm_trainer_daemon.py`**: Ascend 950DT verification & training daemon with nonnegative Schulman `ppo_kl`.
 
-## Verified Results
+## Verified Results (4x H20-3e vLLM <-> 8x Ascend 950DT vLLM-Ascend)
 
-- `20 / 20` Scheme-1 operators SHA-256 bit-identical (H20 == Ascend 950DT).
-- `40 / 40` layers & full-vocab FP32 logits/logprobs SHA-256 bit-identical (Prefill == Decode = 0).
-- `batch_size = 32`, `max_new_tokens = 2048` 2-step GSM8K GRPO closed loop (`8,514` verified tokens across
-  Step 0 and Step 1 after live LoRA weight sync): **`0` bit diffs**, **`logp_max_abs_diff = 0.0`**,
-  **`rollout_probs_diff_max = 0.0`**, **`ppo_kl = 0.0`** on both steps.
+- Gate 1: `20/20` Scheme-1 operators SHA-256 bit-identical.
+- Gate 2: `40/40` layers + full-vocab FP32 logits/logprobs SHA-256 bit-identical; `0` Prefill vs. Decode mismatches.
+- Gate 4 (`B = 32`, `max_new_tokens = 2048`, 2 GSM8K GRPO steps, `8,415` verified tokens):
+  - Step 0 (`3,325` tokens): `verify_bit_diffs = 0`, `train_vs_rollout_bit_diffs = 0`, `train_vs_verify_bit_diffs = 0`, `train_pre_update_ratio_max_abs_err = 0.0`, `ppo_kl = 0.0`, `grad_norm = 0.008615`, `lora_B_l2 = 0.056461`.
+  - Step 1 (`5,090` tokens, post live LoRA weight sync `943da167... -> b237210a... -> b0d60555...`): `verify_bit_diffs = 0`, `train_vs_rollout_bit_diffs = 0`, `train_vs_verify_bit_diffs = 0`, `train_pre_update_ratio_max_abs_err = 0.0`, `ppo_kl = 0.0`, `grad_norm = 0.007781`, `lora_B_l2 = 0.087811`.
+
+## CPU Unit Tests
+
+```bash
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -sv tests/ut/ops/test_xarch_dsv41_ops.py
+```
