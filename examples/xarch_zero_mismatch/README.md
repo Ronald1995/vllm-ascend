@@ -1,22 +1,19 @@
-# Cross-Architecture Zero-Mismatch DeepSeek-V4.1-Flash Plugin for vLLM-Ascend
+# Cross-Vendor Zero-Mismatch RL on Ascend 950DT (DeepSeek-V4.1-Flash-1017)
 
-Non-invasive `vllm-ascend` V2 ModelRunner plugin and Canonical-Forward / Native-BF16-Backward GRPO LoRA trainer achieving exact bitwise log-probability identity (`bit_diffs = 0`, `logp_max_abs_diff = 0.0`, `train_pre_update_ratio_max_abs_err = 0.0`) across NVIDIA H20-3e (`vllm`) and Huawei Ascend 950DT (`vllm-ascend`).
+Canonical Scheme-1 cross-architecture operators (`dsv41_xarch_ops.py`), full 40-layer DeepSeek-V4.1-Flash-1017 backbone (`dsv41_xarch_model.py`), and standalone pure-PyTorch NPU full-40-layer GRPO LoRA trainer (`dsv41_950_trainer.py`, `dsv41_950_pytorch_trainer_daemon.py`) achieving bitwise-identical (`0` bit diffs) train-inference log-probabilities between `4x NVIDIA H20-3e` (`vLLM 0.31.0` rollout) and `8x Huawei Ascend 950DT` (`torch 2.10.0 + torch_npu 2.10.0.post7`, **zero `vLLM` / `vLLM-Ascend` runtime on the training side**).
 
-## Architecture
+## Key Design
 
-- **`dsv41_xarch_ops.py`**: Scheme-1 canonical primitives (3-slice Ozaki-I via exact `INT8 x INT8 -> INT32`, 0-SFU nonlinear ops, fixed pairwise reduction trees, vectorized `sparse_attn_xarch`).
-- **`dsv41_xarch_model.py`**: 40-layer DeepSeek-V4.1-Flash-1017 model keeping FP4 routed experts, FP8 dense weights, UE8M0 scales, and POSIX `mmap` Engram tables packed, with full Layer-34 shared-state capture (`h`, `pre_mix`, `compress_kv`, `topk_idxs_raw`, `index_k`, `candidates`).
-- **`vllm_xarch_dsv41_plugin.py`**: Registers `XArchDeepseekV41ForCausalLM` in `ModelRegistry` and hooks both V1 (`Sampler.compute_logprobs`) and V2 (`vllm_ascend.worker.v2.sample.logprob.compute_token_logprobs`).
-- **`dsv41_950_trainer.py`**: Canonical-Forward / Native-BF16-Backward GRPO LoRA trainer (`_CanonicalLayerAutograd` + `_CanonicalHeadLogprobAutograd`) over layers `35..39` (20 LoRA pairs, `r=4`, `alpha=16`, `616,960` params, FP32 AdamW). Ensures `new_lp_before_step == rollout_lp == verify_lp` bit-for-bit (`ratio == 1.0`, `clip_frac == 0.0`) before every optimizer step.
-- **`dsv41_950_vllm_trainer_daemon.py`**: Ascend 950DT verification & training daemon with nonnegative Schulman `ppo_kl`.
+- **Zero `vLLM-Ascend` on the training side**: `dsv41_950_pytorch_trainer_daemon.py` runs directly on PyTorch + `torch_npu`. A single 40-layer canonical forward pass produces training log-probabilities directly audited against H20 `vLLM` rollout log-probabilities (`train_vs_rollout_bit_diffs == 0`), avoiding any inference server on the training cluster.
+- **All 40 layers LoRA (`layers 0..39`, 160 pairs, `4,935,680` FP32 params)**: `DSV41Full40LayerGRPOTrainer` checkpoints per-layer `(h_in, pre_mix_in)` on CPU RAM and runs explicit single-NPU sequential reverse-order backward (`Layer 39 -> Layer 0`) with `torch.npu.set_device(layer.device)` and per-device FP32 `AdamW`, eliminating cross-NPU autograd deadlocks.
 
-## Verified Results (4x H20-3e vLLM <-> 8x Ascend 950DT vLLM-Ascend)
+## Verified Hardware Results (2-Step GSM8K GRPO, `B=16`, `max_new_tokens=2048`, All 40 Layers LoRA)
 
-- Gate 1: `20/20` Scheme-1 operators SHA-256 bit-identical.
-- Gate 2: `40/40` layers + full-vocab FP32 logits/logprobs SHA-256 bit-identical; `0` Prefill vs. Decode mismatches.
-- Gate 4 (`B = 32`, `max_new_tokens = 2048`, 2 GSM8K GRPO steps, `8,415` verified tokens):
-  - Step 0 (`3,325` tokens): `verify_bit_diffs = 0`, `train_vs_rollout_bit_diffs = 0`, `train_vs_verify_bit_diffs = 0`, `train_pre_update_ratio_max_abs_err = 0.0`, `ppo_kl = 0.0`, `grad_norm = 0.008615`, `lora_B_l2 = 0.056461`.
-  - Step 1 (`5,090` tokens, post live LoRA weight sync `943da167... -> b237210a... -> b0d60555...`): `verify_bit_diffs = 0`, `train_vs_rollout_bit_diffs = 0`, `train_vs_verify_bit_diffs = 0`, `train_pre_update_ratio_max_abs_err = 0.0`, `ppo_kl = 0.0`, `grad_norm = 0.007781`, `lora_B_l2 = 0.087811`.
+| Step | Verified Tokens | `train_vs_rollout_bit_diffs` | `logp_max_abs_diff` | `ppo_kl` (Schulman) | `ratio_max_err` | Active LoRA Layers | `grad_norm` | `lora_B_l2` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Step 0 (initial LoRA) | 1,540 | **0** | **0.0** | **0.0** | **0.0** | **40 / 40** | 0.032057 | 0.159532 |
+| Step 1 (post 40L sync) | 1,926 | **0** | **0.0** | **0.0** | **0.0** | **40 / 40** | 0.038114 | 0.246715 |
+| **Total (32 responses)** | **3,466** | **0 / 3,466** | **0.0** | **0.0** | **0.0** | **40 / 40** | — | — |
 
 ## CPU Unit Tests
 
